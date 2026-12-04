@@ -112,6 +112,53 @@ class EngineTests(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+    def test_server_dying_mid_reply_does_not_kill_the_poller(self):
+        # 2026-12-04: a llama router died mid-reply, /slots raised http.client.IncompleteRead
+        # (an HTTPException, not an OSError), the poll thread died and the panel froze on its
+        # last frame. The poller must count it as a failed poll and keep going.
+        import http.client
+        real = blinkd.http_json
+        fails = {"n": 0}
+
+        def flaky(url, key, timeout=0.5):
+            if "/slots" in url and fails["n"] < 3:
+                fails["n"] += 1
+                raise http.client.IncompleteRead(b"")
+            return real(url, key, timeout)
+
+        blinkd.http_json = flaky
+        try:
+            (engine, _, _, counts), states = self.run_poller("llama")
+        finally:
+            blinkd.http_json = real
+        self.assertEqual(fails["n"], 3)
+        self.assertEqual(engine, blinkd.ENGINE_LLAMA)
+        self.assertIn(blinkd.STATE_GENERATING, states)
+        self.assertGreater(counts["tokens"], 50)
+
+    def test_unexpected_error_restarts_detection(self):
+        # The safety net: an exception nobody listed is logged and detection runs again,
+        # instead of the thread dying silently.
+        p = blinkd.EnginePoller("http://127.0.0.1:9", None)
+        calls = {"n": 0}
+
+        def boom():
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise RuntimeError("unexpected")
+            raise SystemExit  # ends run() for the test
+
+        p._cycle = boom
+        orig_sleep = blinkd.time.sleep
+        blinkd.time.sleep = lambda s: None
+        try:
+            with self.assertRaises(SystemExit):
+                p.run()
+        finally:
+            blinkd.time.sleep = orig_sleep
+        self.assertEqual(calls["n"], 2)
+        self.assertEqual(p.snapshot()[0], blinkd.ENGINE_NONE)
+
     def test_llama(self):
         (engine, _, levels, counts), states = self.run_poller("llama")
         self.assertEqual(engine, blinkd.ENGINE_LLAMA)

@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import glob
+import http.client
 import json
 import math
 import os
@@ -655,40 +656,58 @@ class EnginePoller(threading.Thread):
         return False
 
     def run(self) -> None:
+        # The poll thread must outlive anything an engine does to it. On 2026-12-04 a llama
+        # router died mid-reply, /slots raised http.client.IncompleteRead (not an OSError), the
+        # exception killed this thread, and the sender kept transmitting the last frame: the
+        # panel froze for 40 minutes with nothing in the log. Anything unexpected is now logged
+        # and the engine is detected again.
         while True:
-            engine, state = self._find()
-            with self.lock:
-                if engine != self.engine:
+            try:
+                self._cycle()
+            except Exception as e:  # noqa: BLE001 - the safety net, see above
+                print(f"blinkd: poller error, detecting again: {e!r}", file=sys.stderr)
+                with self.lock:
+                    self.engine, self.state, self.levels = ENGINE_NONE, STATE_DOWN, {}
                     self._reset()
-                self.engine, self.state = engine, state
-                if engine == ENGINE_NONE or state == STATE_DOWN:
-                    self.levels = {}
-            if engine == ENGINE_NONE or state == STATE_DOWN:
                 time.sleep(2)
-                continue
-            # poll the engine until it stops answering, then detect again
-            fails = 0
-            last = time.monotonic()
-            next_scan = last + 1.5
-            while fails < 5:
-                period = 0.05 if engine == ENGINE_LLAMA else 0.1
-                time.sleep(max(0.0, last + period - time.monotonic()))
-                now = time.monotonic()
-                dt, last = now - last, now
-                try:
-                    if engine == ENGINE_LLAMA:
-                        self._poll_llama(dt)
-                    else:
-                        self._poll_strata(dt)
-                    fails = 0
-                except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
-                    fails += 1
-                    if fails == 5:
-                        print(f"blinkd: lost {self.url}: {e!r}", file=sys.stderr)
-                if now >= next_scan:
-                    next_scan = now + 1.5
-                    if self._busy_elsewhere():
-                        break
+
+    def _cycle(self) -> None:
+        """Detect an engine, then poll it until it stops answering or another one gets busy."""
+        engine, state = self._find()
+        with self.lock:
+            if engine != self.engine:
+                self._reset()
+            self.engine, self.state = engine, state
+            if engine == ENGINE_NONE or state == STATE_DOWN:
+                self.levels = {}
+        if engine == ENGINE_NONE or state == STATE_DOWN:
+            time.sleep(2)
+            return
+        # poll the engine until it stops answering, then detect again
+        fails = 0
+        last = time.monotonic()
+        next_scan = last + 1.5
+        while fails < 5:
+            period = 0.05 if engine == ENGINE_LLAMA else 0.1
+            time.sleep(max(0.0, last + period - time.monotonic()))
+            now = time.monotonic()
+            dt, last = now - last, now
+            try:
+                if engine == ENGINE_LLAMA:
+                    self._poll_llama(dt)
+                else:
+                    self._poll_strata(dt)
+                fails = 0
+            # HTTPException: a server dying mid-reply (IncompleteRead, RemoteDisconnected,
+            # BadStatusLine) is a failed poll like a refused connection, not a crash.
+            except (OSError, ValueError, KeyError, TypeError, AttributeError, http.client.HTTPException) as e:
+                fails += 1
+                if fails == 5:
+                    print(f"blinkd: lost {self.url}: {e!r}", file=sys.stderr)
+            if now >= next_scan:
+                next_scan = now + 1.5
+                if self._busy_elsewhere():
+                    break
 
     def _detect(self, url: str) -> tuple[int, int]:
         try:
