@@ -93,8 +93,9 @@ Maya's teal. Two blockers found investigating — resolve both before trying aga
 - Engines run in Docker, so the host's listen socket belongs to `docker-proxy`, not the engine.
   `discover_engines()` matches the *listening* process's cmdline and therefore never finds them —
   `--url` (repeatable) is mandatory in practice, not a convenience. The poller follows whichever
-  engine is actually busy. On wheatley: strata `:8085`, llama routers `:8083`/`:8084`, Maya `:8087`,
-  DeepSeek `:8088`. (Radiance `:8089` was removed 2026-11-24.)
+  engine is actually busy. On wheatley: strata `:8085`, llama router `:8083`,
+  DeepSeek `:8088`. (Radiance `:8089` was removed 2026-11-24; llama-voice `:8084` and Maya `:8087`
+  on 2026-12-27. blinkd still recognises Maya, because its engine id is part of the wire protocol.)
 - Engine identity comes from `/health`: strata sends `service:"strata"`, Maya sends `version` with
   no `service`, llama.cpp sends neither. Missing the Maya case makes it fall through as llama.cpp.
   DeepSeek (DeepSeek-V4.1-Flash on strata 0.2.7, its own container) also sends `service:"strata"`
